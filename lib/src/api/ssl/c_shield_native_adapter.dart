@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:c_shield_embedded/src/internal/platform/c_shield_embedded_platform_interface.dart';
@@ -25,19 +26,51 @@ import 'package:dio/io.dart';
 /// A Dio `CancelToken` does not cancel the native request.
 ///
 /// Obtain an instance with `CShieldSSL.createDioAdapter()`.
+
+/// What the adapter does with an HTTPS request whose host is not pinned.
+enum CShieldUnpinnedPolicy {
+  /// Delegate to a standard (safe) fallback client. Backwards-compatible default.
+  passthrough,
+
+  /// Reject the request outright (fail-closed). Use when every host the app
+  /// talks to over HTTPS is declared in the pin configuration.
+  reject,
+}
+
 class CShieldNativeHttpAdapter implements HttpClientAdapter {
   /// Creates an adapter that routes requests matching [hostPatterns] to
   /// native.
-  CShieldNativeHttpAdapter({required Set<String> hostPatterns})
-      // Normalize like the native PinningConfig (lowercase, no trailing dot), so that
+  ///
+  /// [unpinnedPolicy] decides what happens to an HTTPS request whose host is
+  /// NOT pinned: [CShieldUnpinnedPolicy.passthrough] (default) delegates it to
+  /// the fallback; [CShieldUnpinnedPolicy.reject] fails it outright.
+  CShieldNativeHttpAdapter({
+    required Set<String> hostPatterns,
+    CShieldUnpinnedPolicy unpinnedPolicy = CShieldUnpinnedPolicy.passthrough,
+  })  // Normalize like the native PinningConfig (lowercase, no trailing dot), so that
       // `API.Example.com` in the configuration still routes requests for `api.example.com`
       // to native.
       : _hostPatterns = hostPatterns.map(_normalize).toSet(),
-        _fallback = IOHttpClientAdapter();
+        _unpinnedPolicy = unpinnedPolicy,
+        // Build the fallback's HttpClient ourselves and force a safe
+        // `badCertificateCallback` on it. Without this, the fallback uses the
+        // app's default `dart:io HttpClient`, which inherits `HttpOverrides.global`;
+        // a host app that set a permissive override (e.g. `=> true` for debugging)
+        // would make ALL unpinned traffic accept any certificate. Resetting the
+        // callback to `=> false` here keeps standard CA validation (fail-closed)
+        // for the fallback regardless of what the host app installs globally.
+        _fallback = IOHttpClientAdapter(
+          createHttpClient: () {
+            final client = HttpClient();
+            client.badCertificateCallback = (_, __, ___) => false;
+            return client;
+          },
+        );
 
   /// Every pinned host pattern (exact / `*.` / `**.`). An HTTPS request matching ANY of them
   /// goes to native; everything else is delegated to [_fallback].
   final Set<String> _hostPatterns;
+  final CShieldUnpinnedPolicy _unpinnedPolicy;
   final HttpClientAdapter _fallback;
 
   @override
@@ -45,6 +78,14 @@ class CShieldNativeHttpAdapter implements HttpClientAdapter {
     final uri = options.uri;
     final isPinnedHost = uri.isScheme('https') && _hostPatterns.any((p) => _hostMatches(uri.host, p));
     if (!isPinnedHost) {
+      // Fail-closed option for apps whose hosts are all known in advance.
+      if (_unpinnedPolicy == CShieldUnpinnedPolicy.reject) {
+        throw DioException(
+          requestOptions: options,
+          type: DioExceptionType.badCertificate,
+          error: 'CShield: host "${uri.host}" is not pinned and unpinnedPolicy is reject.',
+        );
+      }
       return _fallback.fetch(options, requestStream, cancelFuture);
     }
 
