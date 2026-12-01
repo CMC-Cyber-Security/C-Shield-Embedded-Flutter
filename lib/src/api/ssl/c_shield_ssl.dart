@@ -187,18 +187,23 @@ class CShieldSSL {
     }
 
     final client = HttpClient();
-
-    // Called only when the cert fails normal CA validation (self-signed,
-    // unknown CA, hostname mismatch, etc.). Returns true iff the host is pinned
-    // (by any configured pattern) AND the SPKI pin matches.
-    client.badCertificateCallback = (X509Certificate cert, String host, int port) {
-      final hostPins = _pinsForHost(host);
-      if (hostPins == null) return false;
-      final computed = _computeSpkiPin(cert.der);
-      return computed != null && hostPins.contains(computed);
-    };
-
+    client.badCertificateCallback = _pinningBadCertificateCallback;
     return client;
+  }
+
+  /// Secondary gate used by [createHttpClient] and [httpOverrides].
+  ///
+  /// `dart:io` calls this ONLY when a certificate fails normal CA validation
+  /// (self-signed, unknown CA, hostname mismatch, …). It returns `true` only
+  /// when the host is pinned (by any configured pattern) AND the leaf's SPKI
+  /// pin matches — so it NEVER blanket-accepts a bad certificate. For a host
+  /// that is not pinned it returns `false`, preserving standard fail-closed
+  /// validation.
+  static bool _pinningBadCertificateCallback(X509Certificate cert, String host, int port) {
+    final hostPins = _pinsForHost(host);
+    if (hostPins == null) return false;
+    final computed = _computeSpkiPin(cert.der);
+    return computed != null && hostPins.contains(computed);
   }
 
   /// Returns an [IOClient] (from the `http` package) wrapping the pinned
@@ -252,12 +257,47 @@ class CShieldSSL {
   ///
   /// Throws [CShieldException] with [CShieldErrorCode.sslNotConfigured] if
   /// [configure] has not been called.
-  static HttpClientAdapter createDioAdapter() {
+  static HttpClientAdapter createDioAdapter({
+    CShieldUnpinnedPolicy unpinnedPolicy = CShieldUnpinnedPolicy.passthrough,
+  }) {
     final map = _pinsByHost;
     if (map == null) {
       throw const CShieldException(CShieldErrorCode.sslNotConfigured, 'CShieldSSL has not been configured. Call CShieldSSL.configure() first.');
     }
-    return CShieldNativeHttpAdapter(hostPatterns: map.keys.toSet());
+    return CShieldNativeHttpAdapter(hostPatterns: map.keys.toSet(), unpinnedPolicy: unpinnedPolicy);
+  }
+
+  // ── httpOverrides ────────────────────────────────────────────────────────
+
+  /// Returns an [HttpOverrides] that applies **leaf-only SPKI pinning** to every
+  /// `dart:io` [HttpClient] in the process — including clients the app does not
+  /// create directly, such as `Image.network` / `NetworkImage`, `CachedNetworkImage`
+  /// and third-party packages.
+  ///
+  /// Install it ONCE, **after** [configure] / [configureHosts]:
+  /// ```dart
+  /// await CShieldSSL.configureHosts(pinsByHost: {'**.example.com': ['sha256/...']});
+  /// HttpOverrides.global = CShieldSSL.httpOverrides();
+  /// ```
+  ///
+  /// Behaviour per host:
+  /// - **pinned host**: a certificate that fails system validation is accepted
+  ///   only if its leaf SPKI pin matches; otherwise rejected;
+  /// - **any other host**: standard CA validation applies, and a bad certificate
+  ///   is **rejected** (fail-closed) — this NEVER blanket-accepts like a
+  ///   `badCertificateCallback => true` override.
+  ///
+  /// This is a safe drop-in replacement for a custom permissive `HttpOverrides`.
+  /// For the primary API traffic prefer [createDioAdapter] (full-chain pinning on
+  /// the native side); this override covers the leftover `dart:io` paths.
+  ///
+  /// Throws [CShieldException] with [CShieldErrorCode.sslNotConfigured] if
+  /// [configure] has not been called.
+  static HttpOverrides httpOverrides() {
+    if (_pinsByHost == null) {
+      throw const CShieldException(CShieldErrorCode.sslNotConfigured, 'CShieldSSL has not been configured. Call CShieldSSL.configure() first.');
+    }
+    return _CShieldHttpOverrides();
   }
 
   // ── verifyPin ──────────────────────────────────────────────────────────
@@ -362,5 +402,16 @@ class CShieldSSL {
     i++; // tag
     final (contentOffset, length) = _readLength(data, i);
     return contentOffset + length;
+  }
+}
+
+/// [HttpOverrides] that installs [CShieldSSL]'s leaf-only SPKI pinning on every
+/// `dart:io` [HttpClient]. Created via [CShieldSSL.httpOverrides].
+class _CShieldHttpOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    final client = super.createHttpClient(context);
+    client.badCertificateCallback = CShieldSSL._pinningBadCertificateCallback;
+    return client;
   }
 }
