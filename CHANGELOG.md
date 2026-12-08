@@ -1,3 +1,9 @@
+## 1.0.5
+
+- iOS anti screen capture
+- iOS anti key logger
+- improve certificate pinning 
+
 ## 1.0.4
 
 - add device attestation API (`CShieldAttest`): readiness state/`awaitReady`/state stream, trust level L0–L5 and on-demand `ensureTrust` (Play Integrity) — Android

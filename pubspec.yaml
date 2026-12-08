@@ -1,6 +1,6 @@
 name: c_shield_embedded
 description: "App and API protection for Flutter: request signing, device attestation, SSL pinning, and anti-malware, overlay, auto-click and keylogger guards. Requires C-Shield native SDKs."
-version: 1.0.4
+version: 1.0.5
 homepage: https://github.com/CMC-Cyber-Security/C-Shield-Embedded-Flutter
 repository: https://github.com/CMC-Cyber-Security/C-Shield-Embedded-Flutter
 issue_tracker: https://github.com/CMC-Cyber-Security/C-Shield-Embedded-Flutter/issues
